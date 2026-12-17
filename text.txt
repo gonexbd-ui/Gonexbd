@@ -1,0 +1,122 @@
+import hashlib
+import hmac
+import json
+import logging
+import os
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    whatsapp_verify_token: str
+    whatsapp_app_secret: str
+    log_level: str = "INFO"
+
+    class Config:
+        env_file = ".env"
+
+
+settings = Settings()
+
+# Configure structured logging without exposing raw secrets
+logging.basicConfig(
+    level=getattr(logging, settings.log_level.upper(), logging.INFO),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("whatsapp_webhook")
+
+app = FastAPI(title="WhatsApp Cloud API Webhook")
+
+
+def verify_meta_signature(raw_body: bytes, signature_header: str | None, app_secret: str) -&gt; bool:
+    """Verify the X-Hub-Signature-256 HMAC SHA-256 signature sent by Meta."""
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+    expected_sig = signature_header.split("=", 1)[1]
+    computed_sig = hmac.new(
+        key=app_secret.encode("utf-8"),
+        msg=raw_body,
+        digestmod=hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(computed_sig, expected_sig)
+
+
+def sanitize_payload(payload: dict[str, Any]) -&gt; dict[str, Any]:
+    """Redact sensitive PII (phone numbers, message text, profile names) before logging."""
+    redacted: dict[str, Any] = {"object": payload.get("object"), "entries": []}
+    for entry in payload.get("entry", []):
+        entry_summary: dict[str, Any] = {"id": entry.get("id"), "changes": []}
+        for change in entry.get("changes", []):
+            val = change.get("value", {})
+            messages = val.get("messages", [])
+            statuses = val.get("statuses", [])
+            entry_summary["changes"].append(
+                {
+                    "field": change.get("field"),
+                    "phone_number_id": val.get("metadata", {}).get("phone_number_id"),
+                    "message_count": len(messages),
+                    "messages": [
+                        {
+                            "id": m.get("id"),
+                            "type": m.get("type"),
+                            "timestamp": m.get("timestamp"),
+                            "from_hash": hashlib.sha256(
+                                str(m.get("from", "")).encode("utf-8")
+                            ).hexdigest()[:12],
+                        }
+                        for m in messages
+                    ],
+                    "status_count": len(statuses),
+                    "statuses": [
+                        {"id": s.get("id"), "status": s.get("status")} for s in statuses
+                    ],
+                }
+            )
+        redacted["entries"].append(entry_summary)
+    return redacted
+
+
+@app.get("/webhook")
+async def verify_webhook(
+    hub_mode: str | None = Query(default=None, alias="hub.mode"),
+    hub_verify_token: str | None = Query(default=None, alias="hub.verify_token"),
+    hub_challenge: str | None = Query(default=None, alias="hub.challenge"),
+) -&gt; Response:
+    """Meta webhook verification endpoint (GET challenge handshake)."""
+    if hub_mode == "subscribe" and hub_verify_token:
+        if hmac.compare_digest(hub_verify_token, settings.whatsapp_verify_token):
+            logger.info("Webhook verified successfully.")
+            return Response(content=hub_challenge or "", media_type="text/plain")
+    logger.warning("Webhook verification failed: invalid mode or verify token.")
+    raise HTTPException(status_code=403, detail="Verification token mismatch")
+
+
+@app.post("/webhook")
+async def receive_webhook(
+    request: Request,
+    x_hub_signature_256: str | None = Header(default=None, alias="X-Hub-Signature-256"),
+) -&gt; dict[str, str]:
+    """Receive and securely log incoming WhatsApp Cloud API events."""
+    raw_body = await request.body()
+
+    if not verify_meta_signature(raw_body, x_hub_signature_256, settings.whatsapp_app_secret):
+        logger.warning("Rejected webhook POST: invalid or missing X-Hub-Signature-256.")
+        raise HTTPException(status_code=401, detail="Invalid payload signature")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        logger.error("Malformed JSON payload received.")
+        raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+
+    if payload.get("object") != "whatsapp_business_account":
+        logger.info("Ignored non-WhatsApp webhook object: %s", payload.get("object"))
+        return {"status": "ignored"}
+
+    safe_log = sanitize_payload(payload)
+    logger.info("Received verified WhatsApp event: %s", json.dumps(safe_log))
+
+    # Always return 200 OK quickly so Meta does not retry delivery
+    return {"status": "received"}
